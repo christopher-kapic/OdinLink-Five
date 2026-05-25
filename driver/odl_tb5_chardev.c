@@ -116,8 +116,6 @@ static long odl_tb5_ioctl(struct file *filp, unsigned int cmd,
 		struct odl_tb5_stream_xfer req;
 		struct odl_tb5_stream *stream;
 		int ret;
-		bool nonblock = filp->f_flags & O_NONBLOCK;
-		const void __user *data;
 
 		if (copy_from_user(&req, uarg, sizeof(req)))
 			return -EFAULT;
@@ -126,14 +124,9 @@ static long odl_tb5_ioctl(struct file *filp, unsigned int cmd,
 		if (!stream)
 			return -ENOENT;
 
-		/* Non-blocking send: fail immediately if no frames available */
-		if (nonblock && !odl_tb5_stream_can_send(stream)) {
-			odl_tb5_stream_put(stream);
-			return -EAGAIN;
-		}
-
-		data = (const void __user *)(uintptr_t)req.data;
-		ret = odl_tb5_stream_send(stream, req.dst_id, data, req.len);
+		ret = odl_tb5_stream_send(stream, req.dst_id,
+					  (const void __user *)req.data,
+					  req.len);
 		odl_tb5_stream_put(stream);
 		return ret;
 	}
@@ -142,7 +135,6 @@ static long odl_tb5_ioctl(struct file *filp, unsigned int cmd,
 		struct odl_tb5_stream_xfer req;
 		struct odl_tb5_stream *stream;
 		int ret;
-		bool nonblock = filp->f_flags & O_NONBLOCK;
 
 		if (copy_from_user(&req, uarg, sizeof(req)))
 			return -EFAULT;
@@ -151,14 +143,8 @@ static long odl_tb5_ioctl(struct file *filp, unsigned int cmd,
 		if (!stream)
 			return -ENOENT;
 
-		/* Non-blocking recv: fail if no data available */
-		if (nonblock && !odl_tb5_stream_can_recv(stream)) {
-			odl_tb5_stream_put(stream);
-			return -EAGAIN;
-		}
-
 		ret = odl_tb5_stream_recv(stream,
-					  (void __user *)(uintptr_t)req.data,
+					  (void __user *)req.data,
 					  req.len,
 					  &req.src_id,
 					  &req.actual_len);
@@ -177,13 +163,9 @@ static long odl_tb5_ioctl(struct file *filp, unsigned int cmd,
 		struct odl_tb5_stream_wait req;
 		struct odl_tb5_stream *stream;
 		int ret;
-		bool nonblock = filp->f_flags & O_NONBLOCK;
 
 		if (copy_from_user(&req, uarg, sizeof(req)))
 			return -EFAULT;
-
-		if (nonblock)
-			return -EAGAIN; /* Use poll() for non-blocking wait */
 
 		stream = odl_tb5_stream_lookup(dev, req.stream_id);
 		if (!stream)
@@ -198,55 +180,15 @@ static long odl_tb5_ioctl(struct file *filp, unsigned int cmd,
 		struct odl_tb5_stream_wait req;
 		struct odl_tb5_stream *stream;
 		int ret;
-		bool nonblock = filp->f_flags & O_NONBLOCK;
 
 		if (copy_from_user(&req, uarg, sizeof(req)))
 			return -EFAULT;
-
-		if (nonblock)
-			return -EAGAIN; /* Use poll() for non-blocking wait */
 
 		stream = odl_tb5_stream_lookup(dev, req.stream_id);
 		if (!stream)
 			return -ENOENT;
 
 		ret = odl_tb5_stream_wait_rx(stream, req.timeout_ms);
-		odl_tb5_stream_put(stream);
-		return ret;
-	}
-
-	case ODL_TB5_IOCTL_STREAM_SEND_DMABUF: {
-		struct odl_tb5_stream_dmabuf req;
-		struct odl_tb5_stream *stream;
-		int ret;
-
-		if (copy_from_user(&req, uarg, sizeof(req)))
-			return -EFAULT;
-
-		stream = odl_tb5_stream_lookup(dev, req.stream_id);
-		if (!stream)
-			return -ENOENT;
-
-		ret = odl_tb5_submit_tx_dmabuf(dev, req.dmabuf_fd,
-					       req.offset, req.len);
-		odl_tb5_stream_put(stream);
-		return ret;
-	}
-
-	case ODL_TB5_IOCTL_STREAM_RECV_DMABUF: {
-		struct odl_tb5_stream_dmabuf req;
-		struct odl_tb5_stream *stream;
-		int ret;
-
-		if (copy_from_user(&req, uarg, sizeof(req)))
-			return -EFAULT;
-
-		stream = odl_tb5_stream_lookup(dev, req.stream_id);
-		if (!stream)
-			return -ENOENT;
-
-		ret = odl_tb5_submit_rx_dmabuf(dev, req.dmabuf_fd,
-					       req.offset, req.len);
 		odl_tb5_stream_put(stream);
 		return ret;
 	}
@@ -421,27 +363,6 @@ static long odl_tb5_ioctl(struct file *filp, unsigned int cmd,
 		spin_unlock(&dev->rx.lock);
 		return 0;
 
-	case ODL_TB5_IOCTL_WAIT_READY: {
-		uint32_t timeout_ms;
-		long ret;
-
-		if (copy_from_user(&timeout_ms, uarg, sizeof(timeout_ms)))
-			return -EFAULT;
-
-		if (timeout_ms == 0) {
-			ret = wait_event_interruptible(dev->state_waitq,
-				dev->state == ODL_TB5_STATE_READY);
-		} else {
-			ret = wait_event_interruptible_timeout(dev->state_waitq,
-				dev->state == ODL_TB5_STATE_READY,
-				msecs_to_jiffies(timeout_ms));
-			if (ret == 0)
-				return -ETIMEDOUT;
-		}
-
-		return ret < 0 ? ret : 0;
-	}
-
 	default:
 		return -ENOTTY;
 	}
@@ -487,47 +408,12 @@ static int odl_tb5_mmap(struct file *filp, struct vm_area_struct *vma)
 				 buf->size);
 }
 
-static __poll_t odl_tb5_poll(struct file *filp, poll_table *wait)
-{
-	struct odl_tb5_file_ctx *ctx = filp->private_data;
-	struct odl_tb5_device *dev = ctx->dev;
-	__poll_t mask = 0;
-
-	/* Wait for TX/RX completion events */
-	poll_wait(filp, &dev->tx.waitq, wait);
-	poll_wait(filp, &dev->rx.waitq, wait);
-
-	/* Readable if RX completions are available */
-	if (atomic_read(&dev->rx.completed) > 0)
-		mask |= EPOLLIN | EPOLLRDNORM;
-
-	/* Writable if TX has room (completed tx < submitted tx means
-	 * some TX completions have drained) */
-	if (atomic_read(&dev->tx.completed) > 0)
-		mask |= EPOLLOUT | EPOLLWRNORM;
-
-	/* Per-stream readability: check if any stream has pending RX */
-	struct odl_tb5_stream *stream;
-	spin_lock(&ctx->lock);
-	list_for_each_entry(stream, &ctx->streams, owner_list) {
-		poll_wait(filp, &stream->rx_waitq, wait);
-		spin_lock(&stream->rx_lock);
-		if (stream->rx_complete > 0)
-			mask |= EPOLLIN | EPOLLRDNORM;
-		spin_unlock(&stream->rx_lock);
-	}
-	spin_unlock(&ctx->lock);
-
-	return mask;
-}
-
 static const struct file_operations odl_tb5_fops = {
 	.owner		= THIS_MODULE,
 	.open		= odl_tb5_open,
 	.release	= odl_tb5_release,
 	.unlocked_ioctl	= odl_tb5_ioctl,
 	.mmap		= odl_tb5_mmap,
-	.poll		= odl_tb5_poll,
 };
 
 int odl_tb5_chardev_create(struct odl_tb5_device *dev)

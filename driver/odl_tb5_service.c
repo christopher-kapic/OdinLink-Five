@@ -21,19 +21,30 @@ module_param(odl_ring_size, uint, 0444);
 MODULE_PARM_DESC(odl_ring_size,
 	"NHI ring entries per direction (power-of-2, default 4096 = 16 MB/batch)");
 
-int odl_loopback_count = 0;
-module_param_named(loopback, odl_loopback_count, int, 0444);
-MODULE_PARM_DESC(loopback,
-	"Create N software loopback devices (max 16, default 0; no NHI hw needed)");
+/* A2-β step 2: tunable rx-poll-timer cadence (µs). 0 disables the timer. */
+unsigned int odl_poll_us = ODL_TB5_POLL_INTERVAL_NS / 1000;
+module_param(odl_poll_us, uint, 0644);
+MODULE_PARM_DESC(odl_poll_us,
+	"rx-poll-timer period in µs (default 10; 0 disables). "
+	"Live-tunable to A/B the cost of the 100k schedule_work/sec kick "
+	"observed in A2-β instrumentation.");
 
-int odl_protocol_mode = 0;
-module_param_named(protocol, odl_protocol_mode, int, 0444);
-MODULE_PARM_DESC(protocol,
-	"XDomain protocol mode: 0=OdinLink (0x4F4C, default), 1=Apple (0xFA57)");
-
-/* Apple protocol uses its own property key and registers as an alternate
- * service so macOS ThunderboltRDMA can discover us via XDomain matching. */
-static struct tb_property_dir *odl_tb5_apple_property_dir;
+/* A2-γ.1: pre-allocated per-stream RX assembly arena. Replaces the
+ * grow-on-demand GFP_ATOMIC kmalloc + memcpy loop in rx_callback.
+ * Sized at stream-create time (GFP_KERNEL, safe context). Assembly is
+ * then a single memcpy per frame; only MSG_END pays one fresh kmalloc
+ * + memcpy to build the rxm->data delivered to userspace.
+ *
+ * Validated 2026-05-21: arena is NOT the perf win we hoped for —
+ * RX p50 unchanged at 786 µs after A2-γ.1, the realloc cost was
+ * negligible vs per-frame NHI workqueue cadence. Patch kept for code
+ * simplicity (no GFP_ATOMIC realloc in hot path) but default arena is
+ * now NCCL chunk size + slack, not 4× headroom. */
+unsigned int odl_rx_asm_arena = ODL_TB5_RX_ASM_ARENA_DEFAULT;
+module_param(odl_rx_asm_arena, uint, 0444);
+MODULE_PARM_DESC(odl_rx_asm_arena,
+	"Per-stream RX assembly arena bytes (default 4 MiB). "
+	"Must be >= max NCCL message size you expect.");
 
 const uuid_t odl_tb5_proto_uuid =
 	UUID_INIT(0x4f444c4e, 0x4b54, 0x4235,
@@ -43,7 +54,6 @@ static struct tb_property_dir *odl_tb5_property_dir;
 
 static const struct tb_service_id odl_tb5_ids[] = {
 	{ TB_SERVICE(ODL_TB5_PROTOCOL_KEY, ODL_TB5_PROTOCOL_ID) },
-	{ TB_SERVICE(ODL_TB5_PROTOCOL_KEY_APPLE, ODL_TB5_PROTOCOL_ID_APPLE) },
 	{ }
 };
 MODULE_DEVICE_TABLE(tbsvc, odl_tb5_ids);
@@ -72,7 +82,6 @@ static int odl_tb5_probe(struct tb_service *svc,
 	dev->state = ODL_TB5_STATE_DISCONNECTED;
 
 	mutex_init(&dev->state_lock);
-	init_waitqueue_head(&dev->state_waitq);
 	spin_lock_init(&dev->tx.lock);
 	spin_lock_init(&dev->rx.lock);
 	init_waitqueue_head(&dev->tx.waitq);
@@ -105,6 +114,11 @@ static int odl_tb5_probe(struct tb_service *svc,
 		       dev->index, ret);
 		goto err_free_dev;
 	}
+
+	/* A2-β: stats must exist before rings/pools, so any early failures
+	 * in ring/pool alloc still have a valid struct to write into.
+	 * debugfs setup is best-effort (silently no-ops if DEBUG_FS=n). */
+	odl_tb5_stats_init(dev);
 
 	ret = odl_tb5_rings_alloc(dev);
 	if (ret) {
@@ -163,7 +177,6 @@ static void odl_tb5_remove(struct tb_service *svc)
 	mutex_lock(&dev->state_lock);
 	saved_state = dev->state;
 	dev->state = ODL_TB5_STATE_DISCONNECTED;
-	wake_up_all(&dev->state_waitq);
 	mutex_unlock(&dev->state_lock);
 
 	if (saved_state == ODL_TB5_STATE_CONNECTED ||
@@ -205,6 +218,7 @@ static void odl_tb5_remove(struct tb_service *svc)
 		tb_xdomain_release_in_hopid(dev->xd, dev->remote_tx_hopid);
 	}
 
+	odl_tb5_stats_free(dev);
 	odl_tb5_chardev_destroy(dev);
 
 	pr_info("odl_tb5: removed device index %d\n", dev->index);
@@ -224,113 +238,82 @@ static int __init odl_tb5_init(void)
 {
 	int ret;
 
-	if (!is_power_of_2(odl_ring_size) ||
-	    odl_ring_size < ODL_TB5_RING_SIZE_MIN ||
-	    odl_ring_size > ODL_TB5_RING_SIZE_MAX) {
-		pr_err("odl_tb5: invalid ring_size=%u (must be power-of-2, %u-%u)\n",
-		       odl_ring_size, ODL_TB5_RING_SIZE_MIN,
-		       ODL_TB5_RING_SIZE_MAX);
-		return -EINVAL;
+	if (odl_ring_size < ODL_TB5_RING_SIZE_MIN ||
+	    odl_ring_size > ODL_TB5_RING_SIZE_MAX ||
+	    !is_power_of_2(odl_ring_size)) {
+		pr_warn("odl_tb5: invalid ring_size=%u, using default %u\n",
+			odl_ring_size, ODL_TB5_RING_SIZE_DEFAULT);
+		odl_ring_size = ODL_TB5_RING_SIZE_DEFAULT;
 	}
 
 	ret = odl_tb5_chardev_init();
-	if (ret)
+	if (ret) {
+		pr_err("odl_tb5: chardev init failed: %d\n", ret);
 		return ret;
-
-	/* If loopback=1 or more, create software-only devices.
-	 * Loopback devices work without Thunderbolt hardware and
-	 * don't need property directories or service registration. */
-	if (odl_loopback_count > 0) {
-		ret = odl_loopback_init();
-		if (ret)
-			goto err_chardev;
-		pr_info("odl_tb5: loopback mode enabled (%d devices)\n",
-			odl_loopback_count);
-		return 0;
 	}
+
+	/* A2-β: create /sys/kernel/debug/odl_tb5/ root (no-op if DEBUG_FS=n) */
+	odl_tb5_stats_module_init();
 
 	odl_tb5_property_dir = tb_property_create_dir(&odl_tb5_proto_uuid);
 	if (!odl_tb5_property_dir) {
+		pr_err("odl_tb5: failed to create property directory\n");
 		ret = -ENOMEM;
-		goto err_chardev;
+		goto err_chardev_exit;
 	}
 
-	/* Choose protocol ID based on mode */
-	u32 protocol_id = ODL_TB5_PROTOCOL_ID;
-	if (odl_protocol_mode == 1)
-		protocol_id = ODL_TB5_PROTOCOL_ID_APPLE;
-
-	const char *protocol_key = ODL_TB5_PROTOCOL_KEY;
-	if (odl_protocol_mode == 1)
-		protocol_key = ODL_TB5_PROTOCOL_KEY_APPLE;
-
 	ret = tb_property_add_immediate(odl_tb5_property_dir, "prtcid",
-					protocol_id);
+					ODL_TB5_PROTOCOL_ID);
 	if (ret)
-		goto err_dir;
+		goto err_property_dir;
 
 	ret = tb_property_add_immediate(odl_tb5_property_dir, "prtcvers",
 					ODL_TB5_PROTOCOL_VER);
 	if (ret)
-		goto err_dir;
+		goto err_property_dir;
 
 	ret = tb_property_add_immediate(odl_tb5_property_dir, "prtcrevs", 1);
 	if (ret)
-		goto err_dir;
+		goto err_property_dir;
 
 	ret = tb_property_add_immediate(odl_tb5_property_dir, "prtcstns", 0);
 	if (ret)
-		goto err_dir;
+		goto err_property_dir;
 
-	ret = tb_register_property_dir(protocol_key,
+	ret = tb_register_property_dir(ODL_TB5_PROTOCOL_KEY,
 				       odl_tb5_property_dir);
-	if (ret)
-		goto err_dir;
-
-	/* In Apple mode, also register under OdinLink's original key so we
-	 * can still talk to other OdinLink nodes. Need a separate directory
-	 * since the same dir can't be registered under two keys. */
-	if (odl_protocol_mode == 1) {
-		odl_tb5_apple_property_dir =
-			tb_property_create_dir(&odl_tb5_proto_uuid);
-		if (!odl_tb5_apple_property_dir) {
-			ret = -ENOMEM;
-			goto err_dir;
-		}
-		tb_property_add_immediate(odl_tb5_apple_property_dir,
-					  "prtcid", ODL_TB5_PROTOCOL_ID);
-		tb_property_add_immediate(odl_tb5_apple_property_dir,
-					  "prtcvers", ODL_TB5_PROTOCOL_VER);
-		tb_property_add_immediate(odl_tb5_apple_property_dir,
-					  "prtcrevs", 1);
-		tb_property_add_immediate(odl_tb5_apple_property_dir,
-					  "prtcstns", 0);
-		ret = tb_register_property_dir(ODL_TB5_PROTOCOL_KEY,
-					odl_tb5_apple_property_dir);
-		if (ret)
-			goto err_dir;
+	if (ret) {
+		pr_err("odl_tb5: failed to register property directory: %d\n",
+		       ret);
+		goto err_property_dir;
 	}
 
-	odl_tb5_proto_register();
+	ret = odl_tb5_proto_register();
+	if (ret) {
+		pr_err("odl_tb5: protocol handler registration failed: %d\n",
+		       ret);
+		goto err_property_unreg;
+	}
 
 	ret = tb_register_service_driver(&odl_tb5_driver);
-	if (ret)
-		goto err_proto;
+	if (ret) {
+		pr_err("odl_tb5: service driver registration failed: %d\n",
+		       ret);
+		goto err_proto_unreg;
+	}
 
-	pr_info("odl_tb5: OdinLink TB5 driver loaded (ring_size=%u)\n",
-		odl_ring_size);
-
+	pr_info("odl_tb5: OdinLink TB5 driver loaded\n");
 	return 0;
 
-err_proto:
+err_proto_unreg:
 	odl_tb5_proto_unregister();
-err_dir:
-	if (odl_tb5_apple_property_dir) {
-		tb_property_free_dir(odl_tb5_apple_property_dir);
-		odl_tb5_apple_property_dir = NULL;
-	}
+err_property_unreg:
+	tb_unregister_property_dir(ODL_TB5_PROTOCOL_KEY,
+				   odl_tb5_property_dir);
+err_property_dir:
 	tb_property_free_dir(odl_tb5_property_dir);
-err_chardev:
+	odl_tb5_property_dir = NULL;
+err_chardev_exit:
 	odl_tb5_chardev_exit();
 	return ret;
 }
@@ -339,17 +322,23 @@ static void __exit odl_tb5_exit(void)
 {
 	struct odl_tb5_device *dev, *tmp;
 
-	/* Clean up software loopback devices first (no NHI/hardware deps) */
-	if (odl_loopback_count > 0) {
-		odl_loopback_exit();
-		goto out;
-	}
-
 	/*
-	 * Explicit cleanup of remaining devices.
-	 * This is a safeguard in case tb_unregister_service_driver()
-	 * did not remove all devices (e.g., due to a hotplug error).
+	 * Order matters: unregister the service driver FIRST so the bus calls
+	 * odl_tb5_remove(svc) for every bound tb_service. odl_tb5_remove() reaches
+	 * into svc->drvdata to find its odl_tb5_device, then list_del's + kfrees it
+	 * itself — so by the time we get here the list should be empty for normal
+	 * unloads. The list iteration below is a SAFEGUARD for the orphan case
+	 * (hotplug error left a device on the list without a bound service).
+	 *
+	 * The previous order (cleanup-then-unregister) freed each dev BEFORE the
+	 * bus called odl_tb5_remove(svc), giving the remove callback a freed dev
+	 * pointer (LIST_POISON1 in the list head) → kernel oops in odl_tb5_remove.
+	 * Live-hit on gate9a-pair 2026-05-20 when a peer was actually bound (i.e.,
+	 * every successful XDomain pair). Solo runs were unaffected because no
+	 * tb_service was ever bound, so the list was empty and no double-free.
 	 */
+	tb_unregister_service_driver(&odl_tb5_driver);
+
 	mutex_lock(&odl_tb5_devices_lock);
 	list_for_each_entry_safe(dev, tmp, &odl_tb5_devices_list, list) {
 		pr_warn("odl_tb5: cleaning up orphaned device at exit\n");
@@ -370,29 +359,18 @@ static void __exit odl_tb5_exit(void)
 		odl_tb5_batch_pool_free(dev);
 		odl_tb5_dma_bufs_free(dev);
 		odl_tb5_rings_free(dev);
+		odl_tb5_stats_free(dev);
 		odl_tb5_chardev_destroy(dev);
 		ida_free(&odl_tb5_ida, dev->index);
 		kfree(dev);
 	}
 	mutex_unlock(&odl_tb5_devices_lock);
 
-	tb_unregister_service_driver(&odl_tb5_driver);
 	odl_tb5_proto_unregister();
-
-	/* Unregister property dirs: main dir under its protocol key,
-	 * and the Apple backup dir under OdinLink key if dual-mode */
-	const char *main_key = (odl_protocol_mode == 1)
-		? ODL_TB5_PROTOCOL_KEY_APPLE : ODL_TB5_PROTOCOL_KEY;
-
-	tb_unregister_property_dir(main_key, odl_tb5_property_dir);
+	tb_unregister_property_dir(ODL_TB5_PROTOCOL_KEY,
+				   odl_tb5_property_dir);
 	tb_property_free_dir(odl_tb5_property_dir);
-
-	if (odl_tb5_apple_property_dir) {
-		tb_unregister_property_dir(ODL_TB5_PROTOCOL_KEY,
-					   odl_tb5_apple_property_dir);
-		tb_property_free_dir(odl_tb5_apple_property_dir);
-	}
-out:
+	odl_tb5_stats_module_exit();
 	odl_tb5_chardev_exit();
 	ida_destroy(&odl_tb5_ida);
 	pr_info("odl_tb5: OdinLink TB5 driver unloaded\n");

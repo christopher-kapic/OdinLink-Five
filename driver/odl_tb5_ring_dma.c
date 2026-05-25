@@ -36,8 +36,18 @@ enum hrtimer_restart odl_tb5_rx_poll_timer_fn(struct hrtimer *timer)
 {
 	struct odl_tb5_device *dev =
 		container_of(timer, struct odl_tb5_device, rx_poll_timer);
+	unsigned int poll_us;
 
 	if (atomic_read(&dev->removing))
+		return HRTIMER_NORESTART;
+
+	/* A2-β step 2: live-tunable. Snapshot once for atomicity. 0 = stop
+	 * rearming and stop kicking. The timer can be re-engaged later by
+	 * writing a non-zero value if any RX repost re-arms it (see
+	 * stream_create) — but in practice we use 0 only for measurement runs
+	 * where we want to see the IRQ-only completion path. */
+	poll_us = READ_ONCE(odl_poll_us);
+	if (poll_us == 0)
 		return HRTIMER_NORESTART;
 
 	if (dev->tx.ring && dev->tx.started)
@@ -49,7 +59,7 @@ enum hrtimer_restart odl_tb5_rx_poll_timer_fn(struct hrtimer *timer)
 	if (dev->state >= ODL_TB5_STATE_CONNECTED &&
 	    (dev->tx.started || dev->rx.started)) {
 		hrtimer_forward_now(timer,
-				    ns_to_ktime(ODL_TB5_POLL_INTERVAL_NS));
+				    ns_to_ktime((u64)poll_us * 1000ULL));
 		return HRTIMER_RESTART;
 	}
 
@@ -103,10 +113,25 @@ void odl_tb5_tx_callback(struct tb_ring *ring,
 
 	if (atomic_read(&dev->removing))
 		return;
+
+	/* A2-β: count every TX completion (slot + legacy paths) before
+	 * branching, so debugfs callback-rate reflects total ring traffic. */
+	if (canceled)
+		atomic64_inc(&dev->stats.tx_callbacks_cancelled);
+	atomic64_inc(&dev->stats.tx_callbacks);
+
 	slot = container_of(frame, struct odl_tb5_frame_slot, frame);
 
 	if (slot >= dev->frame_pool.slots &&
 	    slot < dev->frame_pool.slots + dev->frame_pool.size) {
+		/* A2-β: submit→complete latency from stamp set at submit. */
+		if (slot->submit_ns) {
+			u64 lat = ktime_get_ns() - slot->submit_ns;
+
+			odl_tb5_stats_observe_tx_lat(&dev->stats, lat);
+			slot->submit_ns = 0;
+		}
+
 		msg = slot->tx_msg;
 		odl_tb5_frame_pool_put(&dev->frame_pool, slot);
 
@@ -117,6 +142,7 @@ void odl_tb5_tx_callback(struct tb_ring *ring,
 
 				atomic_inc(&s->tx_completed);
 				atomic_dec(&s->tx_in_flight);
+				atomic64_inc(&dev->stats.tx_msg_complete);
 				wake_up_interruptible(&s->tx_waitq);
 				kfree(msg);
 			}
@@ -147,6 +173,7 @@ void odl_tb5_tx_batch_callback(struct tb_ring *ring,
 	struct odl_tb5_batch_buf *batch = NULL;
 	struct odl_tb5_tx_msg *msg;
 	int b;
+	int frame_idx;
 
 	ctx = odl_tb5_ring_to_ctx(ring);
 	if (WARN_ON_ONCE(!ctx))
@@ -157,19 +184,51 @@ void odl_tb5_tx_batch_callback(struct tb_ring *ring,
 	if (atomic_read(&dev->removing))
 		return;
 
-	/* Identify which batch buffer owns this frame (8 entries max) */
-	for (b = 0; b < ODL_TB5_BATCH_BUF_COUNT; b++) {
-		struct odl_tb5_batch_buf *candidate = &dev->batch_pool.bufs[b];
+	/* A2-β: per-frame TX callback rate (throughput-mode path) */
+	if (canceled)
+		atomic64_inc(&dev->stats.tx_callbacks_cancelled);
+	atomic64_inc(&dev->stats.tx_callbacks);
 
-		if (frame >= &candidate->frames[0] &&
-		    frame < &candidate->frames[ODL_TB5_BATCH_FRAMES]) {
-			batch = candidate;
-			break;
+	/* A2-β step 1: O(1) batch lookup by pointer arithmetic. All batches
+	 * live in the contiguous bufs[] array; each batch has frames[] at a
+	 * fixed offset inside the struct. The byte offset from bufs[0].frames[0]
+	 * to the current frame divided by sizeof(batch_buf) yields the batch
+	 * index, since (i * sizeof(ring_frame)) is bounded above by
+	 * (BATCH_FRAMES * sizeof(ring_frame)) ≤ sizeof(batch_buf). Replaces a
+	 * O(BATCH_BUF_COUNT) linear scan that was ~50 ns × 64 iters × 17 k/s
+	 * post-A2-α. */
+	{
+		ptrdiff_t base_off =
+			(char *)frame - (char *)&dev->batch_pool.bufs[0].frames[0];
+
+		if (base_off < 0) {
+			WARN_ON_ONCE(1);
+			return;
+		}
+		b = base_off / sizeof(struct odl_tb5_batch_buf);
+		if (b >= ODL_TB5_BATCH_BUF_COUNT) {
+			WARN_ON_ONCE(1);
+			return;
+		}
+		batch = &dev->batch_pool.bufs[b];
+		/* Defense in depth: confirm frame really lies inside this batch's
+		 * frames[] (cheap range check). */
+		if (frame < &batch->frames[0] ||
+		    frame >= &batch->frames[ODL_TB5_BATCH_FRAMES]) {
+			WARN_ON_ONCE(1);
+			return;
 		}
 	}
 
-	if (WARN_ON_ONCE(!batch))
-		return;
+	/* A2-β: per-frame submit→complete latency, paired by frame index. */
+	frame_idx = frame - &batch->frames[0];
+	if (frame_idx >= 0 && frame_idx < ODL_TB5_BATCH_FRAMES &&
+	    batch->submit_ns[frame_idx]) {
+		u64 lat = ktime_get_ns() - batch->submit_ns[frame_idx];
+
+		odl_tb5_stats_observe_tx_lat(&dev->stats, lat);
+		batch->submit_ns[frame_idx] = 0;
+	}
 
 	msg = batch->tx_msg;
 
@@ -184,6 +243,7 @@ void odl_tb5_tx_batch_callback(struct tb_ring *ring,
 
 		atomic_inc(&s->tx_completed);
 		atomic_dec(&s->tx_in_flight);
+		atomic64_inc(&dev->stats.tx_msg_complete);
 		wake_up_interruptible(&s->tx_waitq);
 		kfree(msg);
 	}
@@ -205,6 +265,11 @@ void odl_tb5_rx_callback(struct tb_ring *ring,
 	if (!dev || atomic_read(&dev->removing))
 		return;
 
+	/* A2-β: count every RX completion (per 4 KB frame) */
+	if (canceled)
+		atomic64_inc(&dev->stats.rx_callbacks_cancelled);
+	atomic64_inc(&dev->stats.rx_callbacks);
+
 	/* Check if this is a frame pool slot (new stream path) */
 	if (dev && dev->frame_pool.slots) {
 		slot = container_of(frame, struct odl_tb5_frame_slot, frame);
@@ -212,6 +277,15 @@ void odl_tb5_rx_callback(struct tb_ring *ring,
 		if (slot >= dev->frame_pool.slots &&
 		    slot < dev->frame_pool.slots + dev->frame_pool.size) {
 			void *data = slot->virt;
+
+			/* A2-γ.2: per-frame post→delivery latency.
+			 * Captured for ALL pool-slot RX callbacks, including
+			 * canceled ones (cancellation latency is itself
+			 * informative — separates "HW finished the frame but
+			 * we cancelled in flight" from "wire delivery"). */
+			if (slot->rx_post_ns)
+				odl_tb5_stats_observe_rx_cb_lat(&dev->stats,
+					ktime_get_ns() - slot->rx_post_ns);
 
 			atomic_dec(&dev->rx_posted);
 
@@ -260,35 +334,24 @@ void odl_tb5_rx_callback(struct tb_ring *ring,
 							data + ODL_TB5_STREAM_HDR_SIZE;
 						u8 flags = shdr->flags;
 
-						/* Start of new message — reset assembly */
+						/* A2-γ.1: Pre-allocated arena, replaces the
+						 * old GFP_ATOMIC-grow-on-demand path.
+						 * `rx_asm_buf` is allocated once at
+						 * stream_create with capacity
+						 * `odl_rx_asm_arena`; we never realloc
+						 * here. Assembly is a single memcpy per
+						 * frame. The single per-stream writer
+						 * property (rx_callback for a given ring
+						 * is serialized through the NHI workqueue)
+						 * keeps this safe without extra locking. */
+
+						/* Start of new message — reset assembly cursor (keep arena). */
 						if (flags & ODL_TB5_SHDR_F_MSG_START) {
-							kfree(stream->rx_asm_buf);
-							stream->rx_asm_buf = NULL;
 							stream->rx_asm_len = 0;
-							stream->rx_asm_cap = 0;
 							stream->rx_asm_src_id = shdr->src_id;
 						}
 
-						/* Append payload to assembly buffer */
-						if (stream->rx_asm_len + payload_len >
-						    stream->rx_asm_cap) {
-							size_t new_cap = max_t(size_t,
-								8192,
-								max(stream->rx_asm_cap * 2,
-								    stream->rx_asm_len +
-								    payload_len));
-							void *nb = kmalloc(new_cap,
-									   GFP_ATOMIC);
-							if (nb) {
-								if (stream->rx_asm_buf)
-									memcpy(nb,
-									       stream->rx_asm_buf,
-									       stream->rx_asm_len);
-								kfree(stream->rx_asm_buf);
-								stream->rx_asm_buf = nb;
-								stream->rx_asm_cap = new_cap;
-							}
-						}
+						/* Append payload to arena. Single memcpy, no kmalloc. */
 						if (stream->rx_asm_buf &&
 						    stream->rx_asm_len + payload_len <=
 						    stream->rx_asm_cap) {
@@ -296,59 +359,70 @@ void odl_tb5_rx_callback(struct tb_ring *ring,
 							       stream->rx_asm_len,
 							       payload, payload_len);
 							stream->rx_asm_len += payload_len;
+						} else if (stream->rx_asm_buf) {
+							/* Arena overflow: a single
+							 * message exceeds odl_rx_asm_arena.
+							 * Drop the rest; MSG_END sees len=0
+							 * and skips delivery. */
+							atomic64_inc(&dev->stats.rx_asm_overflow);
+							stream->rx_asm_len = 0;
 						}
 
-						/* End of message — enqueue complete msg */
+						/* End of message — copy from arena to a
+						 * fresh right-sized data buffer, enqueue. */
 						if (flags & ODL_TB5_SHDR_F_MSG_END) {
 							struct odl_tb5_rx_msg *rxm;
 							unsigned long rxflags;
 
+							if (!stream->rx_asm_len)
+								goto rxm_done;
+
 							rxm = kzalloc(sizeof(*rxm),
 								      GFP_ATOMIC);
-							if (rxm && stream->rx_asm_buf) {
-								rxm->data = stream->rx_asm_buf;
-								rxm->len = stream->rx_asm_len;
-								rxm->src_id =
-									stream->rx_asm_src_id;
-								rxm->flags =
-									ODL_TB5_SHDR_F_MSG_END;
+							if (!rxm)
+								goto rxm_done;
 
-								spin_lock_irqsave(
+							rxm->data = kmalloc(stream->rx_asm_len,
+									    GFP_ATOMIC);
+							if (!rxm->data) {
+								kfree(rxm);
+								goto rxm_done;
+							}
+							memcpy(rxm->data,
+							       stream->rx_asm_buf,
+							       stream->rx_asm_len);
+							rxm->len = stream->rx_asm_len;
+							rxm->src_id = stream->rx_asm_src_id;
+							rxm->flags = ODL_TB5_SHDR_F_MSG_END;
+
+							spin_lock_irqsave(
+								&stream->rx_lock,
+								rxflags);
+							if (stream->rx_queue_len <
+							    stream->rx_queue_max) {
+								list_add_tail(
+									&rxm->list,
+									&stream->rx_queue);
+								stream->rx_queue_len++;
+								spin_unlock_irqrestore(
 									&stream->rx_lock,
 									rxflags);
-								if (stream->rx_queue_len <
-								    stream->rx_queue_max) {
-									list_add_tail(
-										&rxm->list,
-										&stream->rx_queue);
-									stream->rx_queue_len++;
-									spin_unlock_irqrestore(
-										&stream->rx_lock,
-										rxflags);
-									atomic_inc(
-										&stream->rx_complete);
-									wake_up_interruptible(
-										&stream->rx_waitq);
-								} else {
-									spin_unlock_irqrestore(
-										&stream->rx_lock,
-										rxflags);
-									kfree(rxm->data);
-									kfree(rxm);
-								}
-
-								/* Buffer ownership transferred
-								 * to rx_msg (or freed above) */
-								stream->rx_asm_buf = NULL;
-								stream->rx_asm_len = 0;
-								stream->rx_asm_cap = 0;
+								atomic_inc(
+									&stream->rx_complete);
+								atomic64_inc(&dev->stats.rx_msg_complete);
+								wake_up_interruptible(
+									&stream->rx_waitq);
 							} else {
+								spin_unlock_irqrestore(
+									&stream->rx_lock,
+									rxflags);
+								kfree(rxm->data);
 								kfree(rxm);
-								kfree(stream->rx_asm_buf);
-								stream->rx_asm_buf = NULL;
-								stream->rx_asm_len = 0;
-								stream->rx_asm_cap = 0;
 							}
+
+rxm_done:
+							/* Reset cursor for next message (arena stays). */
+							stream->rx_asm_len = 0;
 						}
 
 						kref_put(&stream->refcount,
@@ -1074,8 +1148,10 @@ void odl_tb5_frame_pool_free(struct odl_tb5_device *dev)
 struct odl_tb5_frame_slot *odl_tb5_frame_pool_get(struct odl_tb5_frame_pool *pool)
 {
 	struct odl_tb5_frame_slot *slot;
+	struct odl_tb5_device *dev;
 	unsigned long flags;
 	int idx;
+	int free_after;
 
 	spin_lock_irqsave(&pool->lock, flags);
 
@@ -1090,8 +1166,14 @@ struct odl_tb5_frame_slot *odl_tb5_frame_pool_get(struct odl_tb5_frame_pool *poo
 	slot->in_use = true;
 	slot->tx_msg = NULL;
 	pool->free_count--;
+	free_after = pool->free_count;
 
 	spin_unlock_irqrestore(&pool->lock, flags);
+
+	/* A2-β: track pool-exhaustion low watermark for diagnosis */
+	dev = container_of(pool, struct odl_tb5_device, frame_pool);
+	odl_tb5_stats_observe_free_min(&dev->stats.frame_pool_free_min,
+				       free_after);
 	return slot;
 }
 
@@ -1116,9 +1198,11 @@ int odl_tb5_frame_pool_get_batch(struct odl_tb5_frame_pool *pool,
 				 struct odl_tb5_frame_slot **slots,
 				 int requested)
 {
+	struct odl_tb5_device *dev;
 	unsigned long flags;
 	int allocated = 0;
 	int idx = 0;
+	int free_after;
 
 	spin_lock_irqsave(&pool->lock, flags);
 
@@ -1135,8 +1219,15 @@ int odl_tb5_frame_pool_get_batch(struct odl_tb5_frame_pool *pool,
 		slots[allocated++] = &pool->slots[idx];
 		idx++;
 	}
+	free_after = pool->free_count;
 
 	spin_unlock_irqrestore(&pool->lock, flags);
+
+	if (allocated > 0) {
+		dev = container_of(pool, struct odl_tb5_device, frame_pool);
+		odl_tb5_stats_observe_free_min(
+			&dev->stats.frame_pool_free_min, free_after);
+	}
 	return allocated;
 }
 
@@ -1223,12 +1314,20 @@ struct odl_tb5_batch_buf *
 odl_tb5_batch_pool_get(struct odl_tb5_batch_pool *pool)
 {
 	struct odl_tb5_batch_buf *buf;
+	struct odl_tb5_device *dev;
 	unsigned long flags;
+	int free_after;
 
 	spin_lock_irqsave(&pool->lock, flags);
 
 	if (list_empty(&pool->free_list)) {
 		spin_unlock_irqrestore(&pool->lock, flags);
+		/* A2-β: batch pool exhaustion is the canonical back-pressure
+		 * signal — record a zero free observation so the min watermark
+		 * captures it. */
+		dev = container_of(pool, struct odl_tb5_device, batch_pool);
+		odl_tb5_stats_observe_free_min(
+			&dev->stats.batch_pool_free_min, 0);
 		return NULL;
 	}
 
@@ -1237,8 +1336,13 @@ odl_tb5_batch_pool_get(struct odl_tb5_batch_pool *pool)
 	list_del_init(&buf->list);
 	buf->in_use = true;
 	pool->free_count--;
+	free_after = pool->free_count;
 
 	spin_unlock_irqrestore(&pool->lock, flags);
+
+	dev = container_of(pool, struct odl_tb5_device, batch_pool);
+	odl_tb5_stats_observe_free_min(&dev->stats.batch_pool_free_min,
+				       free_after);
 	return buf;
 }
 
@@ -1335,6 +1439,20 @@ struct odl_tb5_stream *odl_tb5_stream_create(struct odl_tb5_device *dev,
 	init_waitqueue_head(&stream->rx_waitq);
 
 	kref_init(&stream->refcount);
+
+	/* A2-γ.1: pre-allocate the RX assembly arena. GFP_KERNEL is fine
+	 * here (process context). On failure we leave rx_asm_buf = NULL
+	 * and the rx_callback path's "if (stream->rx_asm_buf && ...)" guard
+	 * silently drops incoming data on this stream rather than
+	 * grow-on-demand under GFP_ATOMIC. Acceptable: stream creation is
+	 * a one-time event; under memory pressure dropping is better than
+	 * IRQ-context-allocating multi-MB. */
+	stream->rx_asm_buf = kmalloc(odl_rx_asm_arena, GFP_KERNEL);
+	if (stream->rx_asm_buf)
+		stream->rx_asm_cap = odl_rx_asm_arena;
+	else
+		pr_warn("odl_tb5: stream %u: rx_asm_buf alloc(%u) failed; recvs will drop\n",
+			stream->id, odl_rx_asm_arena);
 
 	mutex_lock(&dev->stream_lock);
 	hash_add(dev->streams, &stream->node, stream->id);
@@ -1566,13 +1684,24 @@ static int odl_tb5_stream_send_latency(struct odl_tb5_stream *stream,
 		atomic_inc(&msg->frames_pending);
 		msg->sent += payload;
 
+		/* A2-β: stamp submit time; read in tx_callback to bucket lat. */
+		slot->submit_ns = ktime_get_ns();
+
 		if (tb_ring_tx(dev->tx.ring, &slot->frame) < 0) {
 			atomic_dec(&msg->frames_pending);
 			msg->sent -= payload;
+			slot->submit_ns = 0;
 			odl_tb5_frame_pool_put(pool, slot);
 			ret = -EIO;
 			goto wait_pending;
 		}
+
+		/* A2-β: per-frame submit count + in-flight watermark */
+		atomic64_inc(&dev->stats.tx_submits);
+		odl_tb5_stats_observe_inflight_max(
+			&dev->stats.tx_in_flight_max,
+			(int)(atomic64_read(&dev->stats.tx_submits) -
+			      atomic64_read(&dev->stats.tx_callbacks)));
 	}
 
 	return 0;
@@ -1706,17 +1835,31 @@ static int odl_tb5_stream_send_throughput(struct odl_tb5_stream *stream,
 		atomic_add(nframes, &msg->frames_pending);
 		msg->sent += batch_payload;
 
+		/* A2-β: pre-stamp submit times for this batch; tx_batch_callback
+		 * reads batch->submit_ns[frame_idx] to bucket latency.
+		 * Stamping AS A BATCH before submit (rather than per-frame
+		 * inside the loop) means all frames in a batch share a
+		 * timestamp; the per-frame index resolves to a per-frame
+		 * latency only because completion order varies. */
+		for (i = 0; i < nframes; i++)
+			batch->submit_ns[i] = ktime_get_ns();
+
 		/* Submit all frames in this batch to the ring */
 		for (i = 0; i < nframes; i++) {
 			if (tb_ring_tx(dev->tx.ring,
 				       &batch->frames[i]) < 0) {
 				int unsub = nframes - i;
+				int j;
 
 				atomic_sub(unsub, &batch->frames_pending);
 				atomic_sub(unsub, &msg->frames_pending);
 				msg->sent -= (size_t)unsub *
 					     ODL_TB5_STREAM_PAYLOAD_MAX;
 				batch->total_frames = i;
+				/* Zero the unsubmitted frames' stamps so a
+				 * stale stamp can't pair with a later reuse. */
+				for (j = i; j < nframes; j++)
+					batch->submit_ns[j] = 0;
 				if (i == 0)
 					odl_tb5_batch_pool_put(bpool,
 							       batch);
@@ -1724,6 +1867,13 @@ static int odl_tb5_stream_send_throughput(struct odl_tb5_stream *stream,
 				goto wait_pending;
 			}
 		}
+
+		/* A2-β: bulk per-frame submit count + in-flight watermark */
+		atomic64_add(nframes, &dev->stats.tx_submits);
+		odl_tb5_stats_observe_inflight_max(
+			&dev->stats.tx_in_flight_max,
+			(int)(atomic64_read(&dev->stats.tx_submits) -
+			      atomic64_read(&dev->stats.tx_callbacks)));
 
 		total_sent += batch_payload;
 	}
@@ -1742,26 +1892,6 @@ wait_pending:
 		kfree(msg);
 	}
 	return (int)ret;
-}
-
-/*
- * Non-blocking availability checks (for poll/epoll + async ioctl).
- * Returns true if a send/recv would not block.
- */
-bool odl_tb5_stream_can_send(struct odl_tb5_stream *stream)
-{
-	struct odl_tb5_device *dev = stream->dev;
-	struct odl_tb5_frame_pool *pool = &dev->frame_pool;
-
-	/* Can send if we have frames available and state is ready */
-	return dev->state == ODL_TB5_STATE_READY &&
-	       pool && pool->free_count > ODL_TB5_TX_POOL_RESERVE;
-}
-
-bool odl_tb5_stream_can_recv(struct odl_tb5_stream *stream)
-{
-	/* Can recv if data is already in the RX queue */
-	return atomic_read(&stream->rx_complete) > 0;
 }
 
 /*
@@ -1856,17 +1986,27 @@ void odl_tb5_tx_drain_work_fn(struct work_struct *work)
 				atomic_inc(&msg->frames_pending);
 			}
 
+			/* A2-β: stamp for the drain-worker submit path too */
+			slot->submit_ns = ktime_get_ns();
+
 			if (tb_ring_tx(dev->tx.ring, &slot->frame) < 0) {
 				pr_warn("odl_tb5: tb_ring_tx failed for "
 					"stream %u (sent=%zu/%zu)\n",
 					stream->id, msg->sent, msg->len);
 				msg->sent -= le16_to_cpu(hdr->payload_len);
 				atomic_dec(&msg->frames_pending);
+				slot->submit_ns = 0;
 				odl_tb5_frame_pool_put(&dev->frame_pool, slot);
 				/* Wake waiter so timeout can fire */
 				wake_up_interruptible(&stream->tx_waitq);
 				goto out;
 			}
+
+			atomic64_inc(&dev->stats.tx_submits);
+			odl_tb5_stats_observe_inflight_max(
+				&dev->stats.tx_in_flight_max,
+				(int)(atomic64_read(&dev->stats.tx_submits) -
+				      atomic64_read(&dev->stats.tx_callbacks)));
 
 			did_work = true;
 		}
@@ -1976,6 +2116,12 @@ void odl_tb5_rx_repost(struct odl_tb5_device *dev)
 		slot->frame.sof = ODL_TB5_PDF_SOF_DATA;
 		slot->frame.eof = ODL_TB5_PDF_EOF_DATA;
 
+		/* A2-γ.2: stamp post time. Read in odl_tb5_rx_callback to
+		 * compute post→delivery latency. Set BEFORE tb_ring_rx so a
+		 * very fast HW IRQ + scheduling can't reach rx_callback with
+		 * a stale/zero timestamp. */
+		slot->rx_post_ns = ktime_get_ns();
+
 		if (tb_ring_rx(dev->rx.ring, &slot->frame) < 0) {
 			odl_tb5_frame_pool_put(&dev->frame_pool, slot);
 			break;
@@ -1983,5 +2129,11 @@ void odl_tb5_rx_repost(struct odl_tb5_device *dev)
 
 		atomic_inc(&dev->rx_posted);
 		posted++;
+
+		/* A2-β: count posted RX frames and track in-flight watermark */
+		atomic64_inc(&dev->stats.rx_submits);
+		odl_tb5_stats_observe_inflight_max(
+			&dev->stats.rx_in_flight_max,
+			atomic_read(&dev->rx_posted));
 	}
 }

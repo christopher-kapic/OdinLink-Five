@@ -21,22 +21,14 @@ if(NOT PKG_CONFIG_EXE)
     list(APPEND ODL_MISSING_DEPS "pkg-config")
 endif()
 
-# gdbus-codegen is required only when building the daemon (checked in daemon/CMakeLists.txt)
-# We still probe it here for the missing deps warning, but don't fail on it unless
-# BUILD_DAEMON is ON.
-option(BUILD_DAEMON "Build OdinLink TB5 system daemon" ON)
-option(BUILD_TRAY   "Build OdinLink TB5 tray application" ON)
 find_program(GDBUS_CODEGEN_EXE NAMES gdbus-codegen QUIET)
-if(NOT GDBUS_CODEGEN_EXE AND BUILD_DAEMON)
+if(NOT GDBUS_CODEGEN_EXE)
     list(APPEND ODL_MISSING_DEPS "libglib2.0-dev-bin")
 endif()
 
-# Only check for kernel headers on Linux (required for kernel module build)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    execute_process(COMMAND uname -r OUTPUT_VARIABLE KERNEL_RELEASE OUTPUT_STRIP_TRAILING_WHITESPACE)
-    if(NOT EXISTS "/lib/modules/${KERNEL_RELEASE}/build")
-        list(APPEND ODL_MISSING_DEPS "linux-headers-${KERNEL_RELEASE}")
-    endif()
+execute_process(COMMAND uname -r OUTPUT_VARIABLE KERNEL_RELEASE OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT EXISTS "/lib/modules/${KERNEL_RELEASE}/build")
+    list(APPEND ODL_MISSING_DEPS "linux-headers-${KERNEL_RELEASE}")
 endif()
 
 if(PKG_CONFIG_EXE)
@@ -82,16 +74,9 @@ if(ODL_MISSING_DEPS)
         "  Then re-run cmake.\n"
         "============================================================\n")
     # Fail only if a required dep is missing (not optional fuse3/openssl)
-    # On macOS, skip linux-headers check (kernel module not built there)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        if(NOT KERNEL_GCC OR NOT PKG_CONFIG_EXE OR NOT GDBUS_CODEGEN_EXE
-           OR NOT EXISTS "/lib/modules/${KERNEL_RELEASE}/build")
-            message(FATAL_ERROR "Cannot continue without required dependencies.")
-        endif()
-    else()
-        if(NOT PKG_CONFIG_EXE OR NOT GDBUS_CODEGEN_EXE)
-            message(FATAL_ERROR "Cannot continue without required dependencies.")
-        endif()
+    if(NOT KERNEL_GCC OR NOT PKG_CONFIG_EXE OR NOT GDBUS_CODEGEN_EXE
+       OR NOT EXISTS "/lib/modules/${KERNEL_RELEASE}/build")
+        message(FATAL_ERROR "Cannot continue without required dependencies.")
     endif()
 endif()
 if(NOT ODL_MISSING_DEPS)
@@ -102,9 +87,8 @@ endif()
 # Kernel module
 # =============================================================================
 
-# Build kernel module (odl_tb5.ko) — not part of ALL so CPack preinstall
-# doesn't try to rebuild it. Build explicitly with: make driver
-add_custom_target(driver
+# Build kernel module (odl_tb5.ko)
+add_custom_target(driver ALL
     COMMAND make all CC=${KERNEL_GCC}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/driver
     COMMENT "Building OdinLink TB5 kernel module (odl_tb5.ko)"
@@ -116,19 +100,15 @@ add_subdirectory(lib)
 # RCCL plugin (librccl_net_odl_tb5.so)
 add_subdirectory(rccl)
 
-# NCCL plugin (libnccl-net-ODL_TB5.so) — for CUDA/NVIDIA/PyTorch
-option(BUILD_NCCL "Build OdinLink TB5 NCCL network plugin" ON)
-if(BUILD_NCCL)
-    add_subdirectory(nccl)
-endif()
-
 # CLI tool (odl_tb5_cli)
 add_subdirectory(cli)
 
 # Test suite (odl_tb5_test)
 add_subdirectory(tests)
 
-# Optional: System daemon and tray application (options defined above)
+# Optional: System daemon and tray application
+option(BUILD_DAEMON "Build OdinLink TB5 system daemon" ON)
+option(BUILD_TRAY   "Build OdinLink TB5 tray application" ON)
 
 # Auto-disable if dependencies not found
 if(BUILD_DAEMON AND NOT _CHK_GLIB2_FOUND)
@@ -141,23 +121,13 @@ if(BUILD_TRAY AND (NOT _CHK_GTK3_FOUND OR NOT _CHK_APPIND_FOUND))
     set(BUILD_TRAY OFF)
 endif()
 
-if(BUILD_DAEMON)
+if(BUILD_DAEMON AND BUILD_TRAY)
     add_subdirectory(daemon)
-endif()
-if(BUILD_TRAY)
     add_subdirectory(tray)
-endif()
-
-# Verbs provider plugin (libibverbs-compatible RDMA)
-option(BUILD_VERBS "Build OdinLink TB5 verbs provider plugin" ON)
-if(BUILD_VERBS)
-    add_subdirectory(verbs)
 endif()
 
 message(STATUS "BUILD_DAEMON: ${BUILD_DAEMON}")
 message(STATUS "BUILD_TRAY:   ${BUILD_TRAY}")
-message(STATUS "BUILD_NCCL:   ${BUILD_NCCL}")
-message(STATUS "BUILD_VERBS:  ${BUILD_VERBS}")
 
 # =============================================================================
 # DKMS kernel module install (source files for DKMS to compile per-kernel)
@@ -169,7 +139,6 @@ install(FILES
     driver/odl_tb5_chardev.c
     driver/odl_tb5_ring_dma.c
     driver/odl_tb5_proto.c
-    driver/odl_tb5_loopback.c
     driver/odl_tb5_core.h
     driver/Kbuild
     driver/Makefile
@@ -262,14 +231,8 @@ set(CPACK_DEBIAN_TRAY_PACKAGE_DEPENDS
 # --- rccl ---
 set(CPACK_DEBIAN_RCCL_PACKAGE_NAME "odl-tb5-rccl")
 set(CPACK_DEBIAN_RCCL_DESCRIPTION
-    "OdinLink Thunderbolt 5 RCCL network plugin (AMD ROCm)")
+    "OdinLink Thunderbolt 5 RCCL/NCCL network plugin")
 set(CPACK_DEBIAN_RCCL_PACKAGE_DEPENDS "libodl-tb5-0 (>= ${PROJECT_VERSION})")
-
-# --- nccl ---
-set(CPACK_DEBIAN_NCCL_PACKAGE_NAME "odl-tb5-nccl")
-set(CPACK_DEBIAN_NCCL_DESCRIPTION
-    "OdinLink Thunderbolt 5 NCCL network plugin (NVIDIA CUDA)")
-set(CPACK_DEBIAN_NCCL_PACKAGE_DEPENDS "libodl-tb5-0 (>= ${PROJECT_VERSION})")
 
 include(CPack)
 
@@ -280,8 +243,7 @@ cpack_add_component(library-dev DISPLAY_NAME "Development Headers"  DEPENDS libr
 cpack_add_component(cli         DISPLAY_NAME "CLI Test Tool"        DEPENDS library)
 cpack_add_component(daemon      DISPLAY_NAME "Background Daemon"    DEPENDS library)
 cpack_add_component(tray        DISPLAY_NAME "System Tray App"      DEPENDS daemon)
-cpack_add_component(rccl        DISPLAY_NAME "RCCL Plugin (AMD)"    DEPENDS library)
-cpack_add_component(nccl        DISPLAY_NAME "NCCL Plugin (NVIDIA)"  DEPENDS library)
+cpack_add_component(rccl        DISPLAY_NAME "RCCL Plugin"          DEPENDS library)
 
 # =============================================================================
 # Package target: creates 3 self-contained .deb installers
@@ -289,8 +251,8 @@ cpack_add_component(nccl        DISPLAY_NAME "NCCL Plugin (NVIDIA)"  DEPENDS lib
 #   cmake --build . --target meta-packages
 #
 # Produces:
-#   odl-tb5-minimal_0.1.0_amd64.deb (GPU cluster: dkms+lib+rccl+nccl)
-#   odl-tb5-server_0.1.0_amd64.deb  (headless:    dkms+lib+cli+daemon+rccl+nccl)
+#   odl-tb5-minimal_0.1.0_amd64.deb (GPU cluster: dkms+lib+rccl)
+#   odl-tb5-server_0.1.0_amd64.deb  (headless:    dkms+lib+cli+daemon+rccl)
 #   odl-tb5-full_0.1.0_amd64.deb    (full:        everything)
 # =============================================================================
 
